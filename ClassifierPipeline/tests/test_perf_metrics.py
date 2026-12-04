@@ -42,6 +42,19 @@ def test_aggregate_events_counts_and_latency():
     assert summary["classifier_batch_shapes"]["total_chunks"]["p95"] == 12.0
 
 
+def test_aggregate_events_counts_idempotency_skips_as_attempts():
+    events = [
+        {"ts": 1.0, "stage": "index", "status": "ok", "duration_ms": 1.0, "extra": {}},
+        {"ts": 2.0, "stage": "idempotency_skip", "status": "ok", "duration_ms": None, "extra": {}},
+    ]
+
+    summary = perf_metrics.aggregate_events(events)
+
+    assert summary["counts"]["records_index_attempted"] == 2
+    assert summary["counts"]["records_indexed"] == 1
+    assert summary["counts"]["records_idempotency_skipped"] == 1
+
+
 def test_emit_event_uses_registered_run_metrics_context(tmp_path, monkeypatch):
     importlib.reload(perf_metrics)
     context_dir = tmp_path / "context"
@@ -56,6 +69,8 @@ def test_emit_event_uses_registered_run_metrics_context(tmp_path, monkeypatch):
         enabled=True,
         path=str(events_path),
         context_id="ctx-1",
+        message_trace_enabled=True,
+        message_trace_path=str(tmp_path / "message_trace.jsonl"),
         config=config,
         context_dir=str(context_dir),
     )
@@ -75,6 +90,8 @@ def test_emit_event_uses_registered_run_metrics_context(tmp_path, monkeypatch):
     assert payloads[0]["stage"] == "task_timing"
     assert payloads[0]["extra"]["name"] == "task_update_record"
     assert payloads[0]["context_id"] == "ctx-1"
+    assert resolved["message_trace_enabled"] is True
+    assert resolved["message_trace_path"].endswith("message_trace.jsonl")
 
 
 def test_emit_event_without_explicit_context_id_uses_registered_run_context(tmp_path, monkeypatch):

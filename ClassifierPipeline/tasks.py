@@ -42,10 +42,11 @@ from adsputils import ADSCelery
 import ClassifierPipeline.app as app_module
 import ClassifierPipeline.utilities as utils
 import ClassifierPipeline.perf_metrics as perf_metrics
+import ClassifierPipeline.message_trace as message_trace
 from ClassifierPipeline.classifier import Classifier
 import ClassifierPipeline.pre_ingest_state as pre_ingest_state
 from adsputils import load_config, setup_logging
-from kombu import Queue
+from kombu import Connection, Queue
 from google.protobuf.json_format import Parse, MessageToDict
 from adsmsg import ClassifyRequestRecord, ClassifyRequestRecordList, ClassifyResponseRecord, ClassifyResponseRecordList
 
@@ -63,6 +64,15 @@ config = load_config(proj_home=proj_home)
 logger = setup_logging('tasks.py', proj_home=proj_home,
                         level=config.get('LOGGING_LEVEL', 'INFO'),
                         attach_stdout=config.get('LOG_STDOUT', True))
+
+class NonRetryingFailureTask(app.Task):
+    abstract = True
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        logger.error(f'Task {self.name} failed with exception: {exc}')
+        logger.error(f'Task ID: {task_id}, Args: {args}, Kwargs: {kwargs}')
+        logger.error(f'Exception info: {einfo}')
+        # Do not retry on failure
 
 app.conf.CELERY_QUEUES = (
     Queue("update-record", app.exchange, routing_key="update-record"),
@@ -140,8 +150,9 @@ def prepare_pre_ingest_run(filename, proj_home_path=_UNSET):
 
 # ============================= TASKS ============================================= #
 
-@app.task(queue="update-record")
-def task_update_record(message,pipeline='classifier', output_format='tsv'):
+@app.task(queue="update-record", bind=True)
+@message_trace.trace_task("update")
+def task_update_record(self, message,pipeline='classifier', output_format='tsv'):
     """
     Entry point task to receive classification requests from the master.
 
@@ -159,10 +170,12 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
 
     request_list = utils.classifyRequestRecordList_to_list(message)
     if not request_list:
+        message_trace.mark_task_skipped(self.request)
         logger.info("No records received by task_update_record")
         return {"run_id": None, "records_submitted": 0}
     context_id = _batch_context_id(request_list)
     first_request = request_list[0]
+    flow_ids = message_trace.flow_ids_for_request(self.request, request_list, allow_generate=True)
 
     if 'operation_step' in first_request:
         operation_step = first_request['operation_step']
@@ -256,7 +269,9 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
                 record['run_id'] = run_id
             normalized_records.append(record)
 
-        for sub_batch in _chunk_records(normalized_records, classify_batch_size):
+        for batch_start in range(0, len(normalized_records), classify_batch_size):
+            sub_batch = normalized_records[batch_start:batch_start + classify_batch_size]
+            sub_batch_flow_ids = flow_ids[batch_start:batch_start + classify_batch_size]
             logger.debug("creating output message")
             logger.debug(f"Records {sub_batch}")
             out_message = utils.list_to_ClassifyRequestRecordList(sub_batch)
@@ -267,7 +282,16 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
             if delay_message:
                 logger.debug('Using delay')
                 logger.debug('Output Record before delay: {}'.format(out_message))
-                task_send_input_record_to_classifier.delay(out_message)
+                message_trace.publish_traced(
+                    task_send_input_record_to_classifier,
+                    out_message,
+                    sub_batch,
+                    sub_batch_flow_ids,
+                    run_id,
+                    context_id,
+                    self.request,
+                    config=config,
+                )
             else:
                 task_send_input_record_to_classifier(out_message)
             enqueue_ms = (time.perf_counter() - enqueue_start) * 1000.0
@@ -295,8 +319,9 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
 
 # @app.task(queue="unclassified-queue")
 # @app.task(queue="update-record")
-@app.task(queue="classify-record")
-def task_send_input_record_to_classifier(message):
+@app.task(queue="classify-record", bind=True)
+@message_trace.trace_task("classify")
+def task_send_input_record_to_classifier(self, message):
     """
     Task to perform classification inference on a record.
 
@@ -311,6 +336,7 @@ def task_send_input_record_to_classifier(message):
         return
     run_id = records[0].get("run_id")
     context_id = _batch_context_id(records)
+    input_flow_ids = message_trace.flow_ids_for_request(self.request, records)
     with perf_metrics.timed_profile(
         category="task_timing",
         name="task_send_input_record_to_classifier",
@@ -324,6 +350,7 @@ def task_send_input_record_to_classifier(message):
         logger.debug("Delay set for queue messages: {}".format(delay_message))
 
         claimed_records = []
+        claimed_flow_ids = []
         for index, record in enumerate(records):
             if pre_ingest_state._claim_pre_ingest_stage(
                 record,
@@ -331,8 +358,10 @@ def task_send_input_record_to_classifier(message):
                 pre_ingest_state._PRE_INGEST_CLASSIFY_LEASE_SECONDS,
             ):
                 claimed_records.append(record)
+                claimed_flow_ids.append(input_flow_ids[index])
 
         if not claimed_records:
+            message_trace.mark_task_skipped(self.request)
             logger.info("Skipping classify task because all pre-ingest records were already processed")
             return
 
@@ -429,7 +458,16 @@ def task_send_input_record_to_classifier(message):
 
         if delay_message:
             logger.debug('out_message before delay: {}'.format(out_message))
-            task_index_classified_record.delay(out_message)
+            message_trace.publish_traced(
+                task_index_classified_record,
+                out_message,
+                processed_records,
+                claimed_flow_ids,
+                run_id,
+                context_id,
+                self.request,
+                config=config,
+            )
         else:
             task_index_classified_record(out_message)
 
@@ -437,8 +475,9 @@ def task_send_input_record_to_classifier(message):
 
 
 # @app.task(queue="classify-record")
-@app.task(queue="index-record")
-def task_index_classified_record(message):
+@app.task(queue="index-record", bind=True, base=NonRetryingFailureTask)
+@message_trace.trace_task("index")
+def task_index_classified_record(self, message):
     """
     Task to store classified records into the database.
 
@@ -451,6 +490,7 @@ def task_index_classified_record(message):
     records = utils.classifyRequestRecordList_to_list(message)
     run_id = records[0].get("run_id") if records else None
     context_id = _batch_context_id(records)
+    input_flow_ids = message_trace.flow_ids_for_request(self.request, records)
     logger.debug("Records received for indexing: {}".format(records))
     with perf_metrics.timed_profile(
         category="task_timing",
@@ -497,8 +537,54 @@ def task_index_classified_record(message):
             for record in records:
                 results.append(app.index_record(record))
 
-        for record, success in results:
+        for result_index, (record, success) in enumerate(results):
             record_id = _record_identifier(record)
+
+            if success == "record_already_indexed":
+                identity_kind = "scix_id" if record.get("scix_id") else "bibcode"
+                request_metadata = message_trace.request_metadata(self.request)
+                skip_extra = {
+                    "operation_step": record.get("operation_step"),
+                    "identity_kind": identity_kind,
+                    "idempotency_source": "scores_table_v1",
+                    "celery_task_id": request_metadata.get("celery_task_id"),
+                    "parent_task_id": request_metadata.get("parent_task_id"),
+                    "root_task_id": request_metadata.get("root_task_id"),
+                    "retries": request_metadata.get("retries"),
+                    "redelivered": request_metadata.get("redelivered"),
+                    "routing_key": request_metadata.get("routing_key"),
+                    "worker_hostname": request_metadata.get("worker_hostname"),
+                    "worker_pid": request_metadata.get("worker_pid"),
+                }
+                perf_metrics.emit_event(
+                    stage="idempotency_skip",
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    record_id=record_id,
+                    status="ok",
+                    extra=skip_extra,
+                    config=config,
+                )
+                flow_id = input_flow_ids[result_index] if len(results) == len(input_flow_ids) else None
+                message_trace.emit_trace_event(
+                    "idempotency_skip",
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    request=self.request,
+                    records=[record],
+                    flow_ids=[flow_id],
+                    stage="index",
+                    status="skipped",
+                    identity_kind=identity_kind,
+                    idempotency_source="scores_table_v1",
+                    config=config,
+                )
+                logger.info(
+                    "Skipping previously indexed record %s for run %s",
+                    record_id,
+                    record.get("run_id"),
+                )
+                continue
 
             stage_start = time.perf_counter()
             try:
@@ -551,7 +637,30 @@ def task_index_classified_record(message):
         for output_path in touched_output_paths:
             utils.flush_output_file(output_path)
 
-def out_message(message):
+MASTER_PUBLISH_RETRY_POLICY = {
+    "max_retries": 3,
+    "interval_start": 1,
+    "interval_step": 1,
+    "interval_max": 5,
+}
+
+
+def _master_forwarding_target():
+    target = app.forward_message_dict.get("default")
+    if not target or not target.get("broker") or not target.get("forward message"):
+        raise RuntimeError("Master forwarding is not configured")
+    return target
+
+
+def _create_master_forwarding_connection():
+    target = _master_forwarding_target()
+    return Connection(
+        target["broker"],
+        transport_options={"confirm_publish": True},
+    )
+
+
+def out_message(message, connection=None):
     """
     Helper function to convert and forward a message to the master pipeline.
 
@@ -561,16 +670,21 @@ def out_message(message):
 
     out_message = utils.dict_to_ClassifyResponseRecord(message)
     logger.debug(f"Forwarding message to Master - Message: {out_message}")
-    app.forward_message(out_message)
+    if connection is None:
+        return app.forward_message(out_message)
 
-@app.task(queue="send-record-to-master")
-def task_message_to_master(message):
-    """
-    Task to send the classified record(s) back to the master service.
+    target = _master_forwarding_target()
+    return target["forward message"].apply_async(
+        args=(out_message,),
+        kwargs={},
+        connection=connection,
+        retry=True,
+        retry_policy=MASTER_PUBLISH_RETRY_POLICY,
+    )
 
-    Parameters:
-        message (dict or list): A single record or list of classified records
-    """
+
+def _send_message_to_master(message, connection=None):
+    """Send records to Master, optionally through a caller-owned connection."""
     run_id = message.get("run_id") if isinstance(message, dict) else (message[0].get("run_id") if message else None)
     context_id = message.get("perf_metrics_context_id") if isinstance(message, dict) else ((message[0].get("perf_metrics_context_id")) if message else None)
     record_count = 1 if isinstance(message, dict) else len(message or [])
@@ -583,43 +697,35 @@ def task_message_to_master(message):
         extra={"record_count": record_count},
         config=config,
     ):
-        if isinstance(message, dict):
+        records = [message] if isinstance(message, dict) else message
+        for record in records or []:
             forward_start = time.perf_counter()
             status = "ok"
             try:
-                out_message(message)
-            except Exception:
+                out_message(record, connection=connection)
+            except BaseException:
                 status = "error"
                 raise
             finally:
                 perf_metrics.emit_event(
                     stage="forward",
-                    run_id=message.get("run_id"),
-                    context_id=message.get("perf_metrics_context_id"),
-                    record_id=_record_identifier(message),
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    record_id=_record_identifier(record),
                     duration_ms=(time.perf_counter() - forward_start) * 1000.0,
                     status=status,
                     config=config,
                 )
-        if isinstance(message, list):
-            for msg in message:
-                forward_start = time.perf_counter()
-                status = "ok"
-                try:
-                    out_message(message)
-                except Exception:
-                    status = "error"
-                    raise
-                finally:
-                    perf_metrics.emit_event(
-                        stage="forward",
-                        run_id=msg.get("run_id"),
-                        context_id=msg.get("perf_metrics_context_id"),
-                        record_id=_record_identifier(msg),
-                        duration_ms=(time.perf_counter() - forward_start) * 1000.0,
-                        status=status,
-                        config=config,
-                    )
+
+@app.task(queue="send-record-to-master")
+def task_message_to_master(message):
+    """
+    Task to send the classified record(s) back to the master service.
+
+    Parameters:
+        message (dict or list): A single record or list of classified records
+    """
+    return _send_message_to_master(message)
 
 # @app.task(queue="classify-record")
 @app.task(queue="send-record-to-master")
@@ -644,26 +750,33 @@ def task_resend_to_master(message):
     ):
         logger.info(f"Resending records to master")
 
-        logger.debug('Request list: {}'.format(request_list))
-        for request in request_list:
-            logger.info('Request: {}'.format(request))
+        connection = _create_master_forwarding_connection()
+        try:
+            connection.ensure_connection(max_retries=3)
+            logger.debug('Request list: {}'.format(request_list))
+            for request in request_list:
+                logger.info('Request: {}'.format(request))
 
-            if 'bibcode' in request:
-                record_id = request['bibcode']
-                record_list = app.query_final_collection_table(bibcode=request['bibcode'])
-            elif 'scix_id' in request:
-                record_list = app.query_final_collection_table(scix_id=request['scix_id'])
-            elif 'run_id' in request:
-                record_list = app.query_final_collection_table(run_id=request['run_id'])
+                if 'bibcode' in request:
+                    record_list = app.query_final_collection_table(bibcode=request['bibcode'])
+                elif 'scix_id' in request:
+                    record_list = app.query_final_collection_table(scix_id=request['scix_id'])
+                elif 'run_id' in request:
+                    record_list = app.query_final_collection_table(run_id=request['run_id'])
+                else:
+                    raise ValueError("Resend request requires bibcode, scix_id, or run_id")
 
-            for record in record_list:
-                record_id = None
-                if 'scix_id' in record:
-                    record_id = record['scix_id']
-                if 'bibcode' in record:
-                    record_id = record['bibcode']
-                logger.info(f"Sending record {record_id} to master")
-                task_message_to_master(record)
+                for record in record_list:
+                    record_id = _record_identifier(record)
+                    logger.info(f"Sending record {record_id} to master")
+                    try:
+                        _send_message_to_master(record, connection=connection)
+                    except BaseException:
+                        logger.error(f"Failed to send record {record_id} to master")
+                        raise
+                    logger.info(f"Published record {record_id} to the Master broker")
+        finally:
+            connection.close()
 
 
 @app.task(queue="send-record-to-master")

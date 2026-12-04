@@ -21,6 +21,7 @@ from typing import Dict, Iterable, List, Optional
 from adsputils import load_config
 
 import ClassifierPipeline.perf_metrics as perf_metrics
+import ClassifierPipeline.message_trace as message_trace
 
 
 DEFAULT_BATCH_SIZES = [50, 100, 250, 500]
@@ -166,6 +167,7 @@ def _run_case(
     queue_names: Optional[str] = None,
     system_sample_interval_s: float = 1.0,
     system_load_enabled: bool = True,
+    message_trace_path: Optional[str] = None,
 ) -> Dict[str, object]:
     import ClassifierPipeline.tasks as tasks
     import ClassifierPipeline.utilities as utils
@@ -190,9 +192,26 @@ def _run_case(
         enabled=True,
         path=events_path,
         context_id=metrics_context_id,
+        message_trace_enabled=bool(message_trace_path),
+        message_trace_path=message_trace_path,
         config=config,
         context_dir=context_dir,
     )
+    snapshot_paths = {}
+    trace_queue_names = _parse_csv_list(queue_names or "", str) or [
+        "update-record", "classify-record", "index-record"
+    ]
+    if message_trace_path:
+        trace_dir = os.path.dirname(message_trace_path) or "."
+        os.makedirs(trace_dir, exist_ok=True)
+        snapshot_paths = {
+            "start": os.path.join(trace_dir, "messaging_snapshot_start.json"),
+            "end": os.path.join(trace_dir, "messaging_snapshot_end.json"),
+        }
+        message_trace.write_snapshot(
+            snapshot_paths["start"],
+            message_trace.collect_messaging_snapshot(tasks.app, trace_queue_names),
+        )
     submitted = 0
     system_samples: List[Dict[str, object]] = []
     sampler_stop = threading.Event()
@@ -219,7 +238,18 @@ def _run_case(
                 payload.append(item)
 
             message = utils.list_to_ClassifyRequestRecordList(payload)
-            tasks.task_update_record.delay(message)
+            if message_trace_path:
+                message_trace.publish_root(
+                    tasks.task_update_record,
+                    message,
+                    payload,
+                    run_id,
+                    metrics_context_id,
+                    path=message_trace_path,
+                    config=config,
+                )
+            else:
+                tasks.task_update_record.delay(message)
             submitted += len(payload)
 
         completion = _poll_run_completion(
@@ -236,6 +266,11 @@ def _run_case(
             if sampler_thread is not None:
                 sampler_thread.join(timeout=max(0.1, system_sample_interval_s))
             system_samples.append(perf_metrics.collect_system_sample())
+        if message_trace_path:
+            message_trace.write_snapshot(
+                snapshot_paths["end"],
+                message_trace.collect_messaging_snapshot(tasks.app, trace_queue_names),
+            )
 
     events = perf_metrics.load_events(events_path, run_id=run_id, context_id=metrics_context_id)
     summary = perf_metrics.aggregate_events(
@@ -257,6 +292,8 @@ def _run_case(
         "git_commit": _safe_git_commit(),
         "timestamp_utc": _utc_timestamp(),
         "perf_metrics_context_id": metrics_context_id,
+        "message_trace_path": message_trace_path,
+        "messaging_snapshot_paths": snapshot_paths,
     }
     summary["runtime_metadata"] = _collect_runtime_metadata(config=config)
 
@@ -312,6 +349,11 @@ def cmd_run(args) -> int:
     config = load_config(proj_home=os.path.realpath(os.path.join(os.path.dirname(__file__), "../")))
     output_dir = args.output_dir or config.get("PERF_METRICS_OUTPUT_DIR", os.path.join("logs", "benchmarks"))
     events_path = args.events_path or os.path.join(output_dir, "perf_events.jsonl")
+    message_trace_path = None
+    if bool(getattr(args, "message_trace", False)):
+        message_trace_path = getattr(args, "message_trace_path", None) or os.path.join(
+            output_dir, "message_trace.jsonl"
+        )
     system_sample_interval_s = float(getattr(args, "system_sample_interval", config.get("PERF_SYSTEM_SAMPLE_INTERVAL_S", 1.0)))
     system_load_enabled = not bool(getattr(args, "disable_system_load", False))
     if "PERF_SYSTEM_LOAD_ENABLED" in config:
@@ -329,6 +371,7 @@ def cmd_run(args) -> int:
         queue_names=args.queue_names,
         system_sample_interval_s=system_sample_interval_s,
         system_load_enabled=system_load_enabled,
+        message_trace_path=message_trace_path,
     )
 
     if args.baseline:
@@ -475,6 +518,17 @@ def cmd_compare(args) -> int:
     return 0 if gate.get("pass") else 3
 
 
+def cmd_analyze_trace(args) -> int:
+    result = message_trace.analyze_trace(
+        message_trace.load_trace(args.trace),
+        bibcode=args.bibcode,
+    )
+    if args.output:
+        perf_metrics.write_json(args.output, result)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     config = load_config(proj_home=os.path.realpath(os.path.join(os.path.dirname(__file__), "../")))
 
@@ -492,6 +546,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--poll-interval", type=float, default=2.0)
     run_parser.add_argument("--operation-step", default="classify_verify")
     run_parser.add_argument("--events-path", default=None)
+    run_parser.add_argument("--message-trace", action="store_true", default=False)
+    run_parser.add_argument("--message-trace-path", default=None)
     run_parser.add_argument("--output-dir", default=None)
     run_parser.add_argument("--worker-profile", default="")
     run_parser.add_argument("--queue-names", default="")
@@ -527,6 +583,12 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--p95-regression-limit-pct", type=float, default=default_p95_reg)
     compare_parser.add_argument("--min-throughput-improvement-pct", type=float, default=default_tp_impr)
     compare_parser.set_defaults(func=cmd_compare)
+
+    trace_parser = subparsers.add_parser("analyze-trace", help="Analyze a benchmark message trace")
+    trace_parser.add_argument("--trace", required=True)
+    trace_parser.add_argument("--bibcode", default=None)
+    trace_parser.add_argument("--output", default=None)
+    trace_parser.set_defaults(func=cmd_analyze_trace)
 
     return parser
 

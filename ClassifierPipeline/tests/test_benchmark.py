@@ -45,6 +45,7 @@ def test_cmd_compare_outputs_gate(tmp_path, capsys):
 
 
 def test_run_case_includes_system_load(monkeypatch):
+    monkeypatch.setattr(benchmark, "load_config", lambda **kwargs: {})
     class DummyTask:
         def delay(self, message):
             return None
@@ -127,6 +128,7 @@ def test_run_case_includes_system_load(monkeypatch):
 
 
 def test_run_case_disable_system_load(monkeypatch):
+    monkeypatch.setattr(benchmark, "load_config", lambda **kwargs: {})
     class DummyTask:
         def delay(self, message):
             return None

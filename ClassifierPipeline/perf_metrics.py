@@ -82,6 +82,8 @@ def register_run_metrics_context(
     enabled: bool,
     path: Optional[str],
     context_id: Optional[str] = None,
+    message_trace_enabled: bool = False,
+    message_trace_path: Optional[str] = None,
     config: Optional[dict] = None,
     context_dir: Optional[str] = None,
 ) -> None:
@@ -99,6 +101,8 @@ def register_run_metrics_context(
             "enabled": bool(enabled),
             "path": path,
             "context_id": context_id,
+            "message_trace_enabled": bool(message_trace_enabled),
+            "message_trace_path": message_trace_path,
             "updated_at": time.time(),
         }
         for current_target in targets:
@@ -129,9 +133,17 @@ def resolve_run_metrics_context(
             "enabled": payload.get("enabled"),
             "path": payload.get("path"),
             "context_id": payload.get("context_id"),
+            "message_trace_enabled": payload.get("message_trace_enabled"),
+            "message_trace_path": payload.get("message_trace_path"),
         }
     except Exception:
-        return {"enabled": None, "path": None, "context_id": None}
+        return {
+            "enabled": None,
+            "path": None,
+            "context_id": None,
+            "message_trace_enabled": None,
+            "message_trace_path": None,
+        }
 
 
 def emit_event(
@@ -571,6 +583,7 @@ def aggregate_events(
 
     submitted = 0
     indexed = 0
+    idempotency_skipped = 0
     forwarded = 0
     failure_count = 0
 
@@ -615,6 +628,8 @@ def aggregate_events(
             submitted += int(extra.get("record_count", 1))
         elif stage == "index":
             indexed += 1
+        elif stage == "idempotency_skip":
+            idempotency_skipped += 1
         elif stage in {"forward", "forward_message"}:
             forwarded += 1
 
@@ -647,7 +662,9 @@ def aggregate_events(
     return {
         "counts": {
             "records_submitted": submitted,
+            "records_index_attempted": indexed + idempotency_skipped,
             "records_indexed": indexed,
+            "records_idempotency_skipped": idempotency_skipped,
             "records_forwarded": forwarded,
             "failures": failure_count,
             "backlog": backlog,
@@ -809,7 +826,9 @@ def render_markdown(summary: Dict[str, Any], output_path: str) -> None:
         f"- **Host Load Adjustment Factor**: `{_fmt(load_adjustment_factor)}`",
         f"- **Wall Duration**: `{_fmt(duration)} s`",
         f"- **Submitted**: `{counts.get('records_submitted', 0)}`",
+        f"- **Index Attempted**: `{counts.get('records_index_attempted', counts.get('records_indexed', 0))}`",
         f"- **Indexed**: `{counts.get('records_indexed', 0)}`",
+        f"- **Idempotency Skipped**: `{counts.get('records_idempotency_skipped', 0)}`",
         f"- **Forwarded**: `{counts.get('records_forwarded', 0)}`",
         f"- **Failures**: `{counts.get('failures', 0)}`",
         "",

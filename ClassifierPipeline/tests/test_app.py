@@ -415,8 +415,60 @@ def test_index_records_batch_reuses_existing_score_rows(monkeypatch, base_fake_c
     app = _new_app(module, session)
     records = [{"run_id": 7, "bibcode": "B1", "scix_id": None, "collections": ["Astronomy"], "scores": [0.9] * 8, "operation_step": "classify"}]
     results = app.index_records_batch(records)
-    assert results[0][1] == "record_indexed"
+    assert results[0][1] == "record_already_indexed"
     assert all(not isinstance(item, module.models.ScoreTable) for item in session.added if not isinstance(item, module.models.ModelTable))
+
+
+def test_index_records_batch_skips_existing_and_processes_new_records(monkeypatch, base_fake_config, dummy_logger):
+    module = _import_app_module(monkeypatch, base_fake_config, dummy_logger)
+    existing_score = types.SimpleNamespace(
+        id=9,
+        bibcode="B1",
+        scix_id=None,
+        scores="{}",
+        overrides_id=None,
+        run_id=7,
+    )
+    session = FakeSession([
+        FakeQuery(first_result=None),
+        FakeQuery(first_result=types.SimpleNamespace(id=7, model_id=None)),
+        FakeQuery(all_result=[]),
+        FakeQuery(all_result=[existing_score]),
+        FakeQuery(all_result=[]),
+    ])
+    app = _new_app(module, session)
+    records = [
+        {"run_id": 7, "bibcode": "B1", "scix_id": None, "collections": ["Astronomy"], "scores": [0.9] * 8, "operation_step": "classify"},
+        {"run_id": 7, "bibcode": "B2", "scix_id": None, "collections": ["Astronomy"], "scores": [0.8] * 8, "operation_step": "classify"},
+    ]
+
+    results = app.index_records_batch(records)
+
+    assert [status for _, status in results] == ["record_already_indexed", "record_indexed"]
+    score_rows = [item for item in session.added if isinstance(item, module.models.ScoreTable)]
+    assert [row.bibcode for row in score_rows] == ["B2"]
+
+
+def test_index_records_batch_skips_later_duplicate_in_same_payload(monkeypatch, base_fake_config, dummy_logger):
+    module = _import_app_module(monkeypatch, base_fake_config, dummy_logger)
+    session = FakeSession([
+        FakeQuery(first_result=None),
+        FakeQuery(first_result=types.SimpleNamespace(id=7, model_id=None)),
+        FakeQuery(all_result=[]),
+        FakeQuery(all_result=[]),
+        FakeQuery(all_result=[]),
+    ])
+    app = _new_app(module, session)
+    records = [
+        {"run_id": 7, "bibcode": "B1", "scix_id": None, "collections": ["Astronomy"], "scores": [0.9] * 8, "operation_step": "classify"},
+        {"run_id": 7, "bibcode": "B1", "scix_id": None, "collections": ["Astronomy"], "scores": [0.9] * 8, "operation_step": "classify"},
+    ]
+
+    results = app.index_records_batch(records)
+
+    assert [status for _, status in results] == ["record_indexed", "record_already_indexed"]
+    score_rows = [item for item in session.added if isinstance(item, module.models.ScoreTable)]
+    assert len(score_rows) == 1
 
 
 def test_index_records_batch_preserves_input_order(monkeypatch, base_fake_config, dummy_logger):

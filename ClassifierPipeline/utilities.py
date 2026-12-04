@@ -73,7 +73,7 @@ def classify_record_from_scores(record):
     """
     Post-process a classified record based on configured thresholds.
 
-    Applies classification thresholds from the config file and optionally 
+    Applies classification thresholds from the config file and optionally
     performs additional Earth Science reclassification logic.
 
     Parameters
@@ -350,7 +350,7 @@ def return_fake_data(record):
         Updated record with mock categories, scores, model, and postprocessing info.
     """
 
-    
+
     logger.debug('Retruning Fake data')
 
     record['categories'] = ["Astronomy", "Heliophysics", "Planetary Science", "Earth Science", "NASA-funded Biophysics", "Other Physics", "Other", "Text Garbage"]
@@ -389,7 +389,7 @@ def filter_allowed_fields(input_dict, allowed_fields=None,response=False):
     """
     if allowed_fields is None:
         if response is False:
-            allowed_fields = {'bibcode', 'scix_id', 'status', 'title', 'abstract', 
+            allowed_fields = {'bibcode', 'scix_id', 'status', 'title', 'abstract',
                             'operation_step', 'run_id', 'override', 'output_path',
                             'scores', 'collections', 'collection_scores'}
         else:
@@ -515,7 +515,16 @@ def classifyRequestRecordList_to_list(message):
     request_list = message.classify_requests
     for request in request_list:
         logger.debug(f'Unpacking request: {request}')
-        output_list.append(MessageToDict(request,preserving_proto_field_name=True))
+        record = MessageToDict(request,preserving_proto_field_name=True)
+        if 'run_id' not in record:
+            logger.info(f"Missing run_in id in ClassifyRequestRecord {record}")
+        try:
+            record['run_id'] = request.run_id
+        except KeyError:
+            pass
+        record.setdefault("collections", [])
+        record.setdefault("collection_scores", [])
+        output_list.append(record)
 
     logger.debug(f'Output list from message: {output_list}')
 
@@ -543,7 +552,7 @@ def check_identifier(identifier):
 
     if len(identifier) != 19:
         return None
-    scix_match_pattern = r'^scix:[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}$' 
+    scix_match_pattern = r'^scix:[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}$'
     if re.match(scix_match_pattern, identifier) is not None:
         return 'scix_id'
     else:
